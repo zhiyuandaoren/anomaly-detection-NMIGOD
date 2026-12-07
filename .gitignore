@@ -20,6 +20,7 @@ __pycache__/
 # Virtual environments
 venv/
 .venv/
+.bench_deps/
 env/
 .env/
 
@@ -35,3 +36,30 @@ build/
 # Environment files
 .env
 .env.local
+
+# Regenerated experiment files
+/.repro_deps/
+/sweep_cuda_deps/
+/.paper_build_config_check/
+/tmp/
+/output/
+/results_*/
+/images/
+/metrics/
+/datasets_rare10/large/
+/large_scale_benchmark/data/**/*.csv
+/large_scale_benchmark/data/raw/
+/large_scale_benchmark/results/
+/large_scale_benchmark/semi_supervised_reanalysis/
+/reports/large_semisupervised_5datasets_20261126.md
+/reports/large_dataset_replacements_20261127.md
+/reports/replacement_screen_20261127.md
+/reports/rare10_*.md
+/*/output/
+/*/output_*/
+*.log
+*.aux
+*.blg
+*.fdb_latexmk
+*.fls
+*.synctex.gz

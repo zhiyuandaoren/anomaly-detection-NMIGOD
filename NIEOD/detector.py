@@ -18,7 +18,8 @@ import warnings
 from sklearn.metrics import precision_score, recall_score, f1_score, roc_auc_score
 from numba import njit, prange
 
-warnings.filterwarnings('ignore', category=pd.errors.SettingWithCopyWarning)
+if hasattr(pd.errors, 'SettingWithCopyWarning'):
+    warnings.filterwarnings('ignore', category=pd.errors.SettingWithCopyWarning)
 warnings.filterwarnings('ignore', category=FutureWarning)
 
 
@@ -36,7 +37,6 @@ class AnomalyDetectionFramework:
         self.best_threshold = None
         self.lambda_param = lambda_param
         self.output_folder = "./output"
-        self.lambda_param = 1.0
 
     def get_user_inputs(self):
         print("=== 异常检测系统初始化 (Numba优化版) === ")
@@ -74,9 +74,8 @@ class AnomalyDetectionFramework:
             return 1 if str(val).strip() in self.anomaly_values else 0
 
         self.y_true = self.df_processed[self.target_column].apply(map_anomaly)
-        all_cols = set(self.df_processed.columns)
-        drop_cols = {self.target_column}
-        self.feature_columns = list(all_cols - drop_cols)
+        self.feature_columns = [c for c in self.df_processed.columns
+                                if c != self.target_column]
         print(f"用于训练的特征列：{self.feature_columns} ")
         for col in self.feature_columns:
             if pd.api.types.is_numeric_dtype(self.df_processed[col]):
@@ -212,6 +211,65 @@ class AnomalyDetectionFramework:
 
         return neof_scores
 
+    @staticmethod
+    def _entropy_of_sizes(sizes, denominator):
+        p = np.asarray(sizes, dtype=np.float64) / denominator
+        p = p[p > 0]
+        return float(-np.sum(p * np.log2(p)))
+
+    @classmethod
+    def _exact_attribute_scores(cls, values, numeric, radius, n):
+        """Paper Eq. (9)-(16), using distinct neighborhoods in the covering."""
+        if not numeric:
+            _, inverse, counts = np.unique(values, return_inverse=True,
+                                            return_counts=True)
+            full_entropy = cls._entropy_of_sizes(counts, n)
+            nod = np.zeros(n, dtype=float)
+            weight = np.sqrt(counts[inverse] / n)
+            for category, count in enumerate(counts):
+                revised = counts.copy()
+                revised[category] -= 1
+                revised = revised[revised > 0]
+                minus_entropy = cls._entropy_of_sizes(revised, n - 1)
+                rne = (1 - minus_entropy / full_entropy
+                       if full_entropy > 0 and minus_entropy < full_entropy else 0.0)
+                rnc = count - (n - 1) / len(revised)
+                value = (rne * (n - abs(rnc)) / (2 * n) if rnc > 0 else
+                         rne * np.sqrt((n + abs(rnc)) / (2 * n)))
+                nod[inverse == category] = value
+            return (1 - nod) * weight
+
+        mask = np.abs(values[:, None] - values[None, :]) <= radius + 1e-9
+        sizes = mask.sum(axis=1)
+        _, unique_full = np.unique(mask, axis=0, return_index=True)
+        full_entropy = cls._entropy_of_sizes(sizes[unique_full], n)
+        rng = np.random.default_rng(190521)
+        tokens = rng.integers(0, np.iinfo(np.uint64).max, size=(2, n), dtype=np.uint64)
+        hashes = np.stack([np.bitwise_xor.reduce(
+            np.where(mask, tokens[side][None, :], np.uint64(0)), axis=1)
+            for side in range(2)])
+        contribution = np.empty(n, dtype=float)
+        all_indices = np.arange(n)
+        for removed in range(n):
+            keep = all_indices != removed
+            contained = mask[keep, removed]
+            h0 = hashes[0, keep] ^ np.where(contained, tokens[0, removed], np.uint64(0))
+            h1 = hashes[1, keep] ^ np.where(contained, tokens[1, removed], np.uint64(0))
+            order = np.lexsort((h1, h0))
+            s0, s1 = h0[order], h1[order]
+            first = np.r_[0, np.flatnonzero((s0[1:] != s0[:-1]) |
+                                           (s1[1:] != s1[:-1])) + 1]
+            positions = order[first]
+            new_sizes = sizes[keep][positions] - contained[positions]
+            minus_entropy = cls._entropy_of_sizes(new_sizes, n - 1)
+            rne = (1 - minus_entropy / full_entropy
+                   if full_entropy > 0 and minus_entropy < full_entropy else 0.0)
+            rnc = sizes[removed] - float(np.mean(new_sizes))
+            nod = (rne * (n - abs(rnc)) / (2 * n) if rnc > 0 else
+                   rne * np.sqrt((n + abs(rnc)) / (2 * n)))
+            contribution[removed] = (1 - nod) * np.sqrt(sizes[removed] / n)
+        return contribution
+
     def get_anomaly_scores(self):
         print("\n=== 生成异常分数 (NIEOD算法 - Numba多核加速版) === ")
         X = self.df_processed[self.feature_columns]
@@ -246,15 +304,15 @@ class AnomalyDetectionFramework:
             else:
                 epsilons[j] = 0.0
 
-        # 3. 计算邻域掩码
-        print("[*] 正在并行计算 HEOM 距离与邻域关系...")
-        masks = self._compute_distances_and_masks(X_num, X_cat, is_numeric, epsilons, n, m)
-
-        # 4. 批量计算 NEOF
-        print("[*] 正在并行计算邻域信息熵及异常因子 NEOF...")
-        neof_scores = self._compute_neof_batch(masks, n, m)
-
-        self.scores = neof_scores
+        # 3. Exact distinct-neighborhood covering; process one feature at a
+        # time so categorical datasets do not allocate m dense n×n masks.
+        print("[*] 按论文 Eq. (9)-(16) 计算逐属性 NEOF...")
+        contribution = np.zeros(n, dtype=float)
+        for j in range(m):
+            values = X_num[:, j] if is_numeric[j] else X_cat[:, j]
+            contribution += self._exact_attribute_scores(
+                values, bool(is_numeric[j]), epsilons[j], n)
+        self.scores = 1.0 - contribution / (2 * m)
         print(f"[OK] NIEOD异常分数计算完成 | 范围: [{self.scores.min():.4f}, {self.scores.max():.4f}]")
 
     def optimize_threshold(self):

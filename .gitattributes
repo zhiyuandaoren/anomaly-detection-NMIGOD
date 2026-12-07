@@ -1,0 +1,4 @@
+# Preserve the exact dataset bytes recorded in the SHA-256 manifests.
+/datasets/*.csv -whitespace
+/datasets_original_ratio/*.csv -text -whitespace
+/datasets_rare10/*.csv -text -whitespace

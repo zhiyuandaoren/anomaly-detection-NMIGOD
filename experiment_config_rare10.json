@@ -1,0 +1,64 @@
+{
+  "protocol": "rare10_nested_v1",
+  "method": "NE-GCN",
+  "dataset_root": "datasets_rare10",
+  "large_dataset_root": "large_scale_benchmark/data",
+  "result_root": "results_rare10",
+  "maximum_anomaly_fraction": 0.1,
+  "sampling_seed": 20261104,
+  "retain_all_normals": true,
+  "change_label_mapping": false,
+  "main_split_seeds": [
+    42,
+    7,
+    123,
+    2024,
+    31
+  ],
+  "large_split_seeds": [
+    42,
+    7,
+    123
+  ],
+  "labeled_ratio": 0.2,
+  "hidden_units": 128,
+  "graph_convolution_layers": 2,
+  "epochs": 200,
+  "learning_rate": 0.01,
+  "dropout": 0.5,
+  "weight_decay": 0.0005,
+  "k_neighbors": 10,
+  "inner_folds": 2,
+  "selection_metric": "mean inner-fold average precision",
+  "propagation_candidates": [
+    "original",
+    "retain025",
+    "retain050",
+    "retain075",
+    "entropy_gate",
+    "multiscale",
+    "multiscale_retain050"
+  ],
+  "multiscale_radius_multipliers": [
+    0.5,
+    1.0,
+    2.0
+  ],
+  "semi_supervised_baselines": [
+    "GCN",
+    "GCN-LOF"
+  ],
+  "unsupervised_baselines": [
+    "NIEOD",
+    "ADFNR",
+    "DASOD"
+  ],
+  "metrics": [
+    "F1_at_B",
+    "ROC_AUC",
+    "average_precision"
+  ],
+  "inspection_budget": "ceil(labeled_anomaly_fraction * heldout_objects)",
+  "table_display_standard_deviation": false,
+  "large_result_root": "results_large_paper"
+}

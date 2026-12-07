@@ -26,8 +26,6 @@ class AnomalyDetectionFramework:
         self.output_folder = "./output"
 
         # DASOD 特有参数
-        self.K = 5                # 离散化粒度（数值特征等宽区间数）
-        self.lambda_ratio = 0.05  # 核心概念选择比例 λ
         self.epsilon = 1e-10      # 避免 log(0)
 
         # FCA 相关数据结构
@@ -142,9 +140,14 @@ class AnomalyDetectionFramework:
         # 记录每个特征离散化后的区间/类别对应属性名
         attribute_list = []
         bin_mat = []  # 每行是一个对象，每列是一个属性 (0/1)
+        feature_discrete = np.zeros((n_objects, len(self.feature_columns)), dtype=int)
 
-        for col in self.feature_columns:
+        for feature_index, col in enumerate(self.feature_columns):
             col_data = X[col]
+            if not pd.api.types.is_numeric_dtype(col_data):
+                # Paper section 4.2: apply the same K equal-width intervals
+                # to integer-encoded categories, including mixed datasets.
+                col_data = col_data.astype("category").cat.codes.astype(float)
             if pd.api.types.is_numeric_dtype(col_data):
                 # 等宽离散化
                 min_val = col_data.min()
@@ -167,14 +170,7 @@ class AnomalyDetectionFramework:
                         mask = (col_data > low) & (col_data <= high)
                     bin_mat.append(mask.astype(int))
                     attribute_list.append(attr_names[i])
-            else:
-                # 分类特征：每个类别一个属性
-                categories = col_data.unique()
-                for cat in categories:
-                    mask = (col_data == cat)
-                    bin_mat.append(mask.astype(int))
-                    attribute_list.append(f"{col}='{cat}'")
-
+                    feature_discrete[np.asarray(mask), feature_index] = i + 1
         # 转置得到对象×属性矩阵
         self.formal_context = np.array(bin_mat).T  # shape (n_objects, n_attributes)
         self.attr_names = attribute_list
@@ -193,6 +189,7 @@ class AnomalyDetectionFramework:
         valid_rows = ~((row_sum == 0) | (row_sum == self.formal_context.shape[1]))
         if not np.all(valid_rows):
             self.formal_context = self.formal_context[valid_rows, :]
+            feature_discrete = feature_discrete[valid_rows, :]
             self.y_true = self.y_true[valid_rows].reset_index(drop=True)
             self.df_raw = self.df_raw[valid_rows].reset_index(drop=True)
             self.df_processed = self.df_processed[valid_rows].reset_index(drop=True)
@@ -252,8 +249,10 @@ class AnomalyDetectionFramework:
         # 3. 选择核心概念 (按 extent 支持度降序)
         supports = [len(ext) / n_objects for ext, _ in self.granular_concepts]
         sorted_idx = np.argsort(supports)[::-1]  # 降序
-        n_core = max(1, int(self.lambda_ratio * n_gc))
-        core_indices = sorted_idx[:n_core]
+        boundary = max(1, int(self.lambda_ratio * n_gc))
+        cutoff = len(self.granular_concepts[sorted_idx[boundary - 1]][0])
+        core_indices = [i for i in sorted_idx
+                        if len(self.granular_concepts[i][0]) >= cutoff]
         self.core_concepts = [self.granular_concepts[i] for i in core_indices]
         print(f"选择核心概念数量: {len(self.core_concepts)} (λ={self.lambda_ratio})")
 
@@ -287,30 +286,6 @@ class AnomalyDetectionFramework:
         # 为了效率，我们在离散化时保存每个对象在每个特征上的区间编号
         # 修改前面离散化部分，记录区间映射 (这里简单重建)
         print("计算意图向量...")
-        # 重新得到特征离散索引表 (n_objects × d)
-        feature_discrete = np.zeros((n_objects, len(self.feature_columns)), dtype=int)
-        for j, col in enumerate(self.feature_columns):
-            col_data = X[col]
-            if pd.api.types.is_numeric_dtype(col_data):
-                min_val = col_data.min()
-                max_val = col_data.max()
-                if max_val == min_val:
-                    # 常数列，所有对象区间编号 0
-                    feature_discrete[:, j] = 0
-                else:
-                    width = (max_val - min_val) / self.K
-                    # 计算每个值所在的区间编号
-                    bins = np.linspace(min_val, max_val, self.K+1)
-                    bins[0] = -np.inf  # 包含左边界
-                    bins[-1] = np.inf
-                    indices = np.digitize(col_data, bins[1:-1])  # 返回 1..K
-                    feature_discrete[:, j] = indices - 1  # 转为 0..K-1
-            else:
-                # 分类特征：每个类别映射到唯一编号 (0..n_cat-1)
-                unique = list(col_data.unique())
-                mapping = {v: i for i, v in enumerate(unique)}
-                feature_discrete[:, j] = [mapping[v] for v in col_data]
-
         # 计算每个粒度概念的意图向量 (长度为 d，若概念内所有对象在某特征上取值相同则取该值，否则 0)
         intent_vectors = []
         for ext, _ in self.granular_concepts:
@@ -322,7 +297,7 @@ class AnomalyDetectionFramework:
                 for j in range(len(self.feature_columns)):
                     values = feature_discrete[ext_list, j]
                     if np.all(values == values[0]):
-                        vec[j] = values[0] + 1  # 使用 1..K 表示，0 表示不一致
+                        vec[j] = values[0]  # 1..K are the same bins as the formal context
                     else:
                         vec[j] = 0
             intent_vectors.append(vec)
@@ -404,17 +379,12 @@ class AnomalyDetectionFramework:
                 self.CCOF_scores[x] = 0.0
                 continue
             total = 0.0
-            sum_weight = 0.0
             for idx in concepts:
                 ext_size = len(extents[idx])
                 # 论文 Eq.12: W(X_j, B_j) = 1 - (|X_j| / |U|)^(1/3)
                 w = 1 - np.cbrt(ext_size / n_objects)
                 total += self.GOD_scores[idx] * w
-                sum_weight += w
-            if sum_weight > 0:
-                self.CCOF_scores[x] = total / sum_weight
-            else:
-                self.CCOF_scores[x] = 0.0
+            self.CCOF_scores[x] = total / len(concepts)
 
         # 9. 计算每个对象的 GPDF (全局属性稀有度)
         # 计算每个属性的全局概率 P(a)

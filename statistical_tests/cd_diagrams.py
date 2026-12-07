@@ -18,7 +18,7 @@ import os
 # Configuration
 # ============================================================
 
-ALGORITHMS = ['ADFNR', 'DASOD', 'GCN', 'GCN-LOF', 'NIEOD', 'NMIGOD']
+ALGORITHMS = ['ADFNR', 'DASOD', 'GAE', 'GCN', 'GCN-LOF', 'NIEOD', 'NMIGOD']
 ALPHA = 0.05
 
 # Critical values for the two-tailed Nemenyi test (q-values)
@@ -423,7 +423,7 @@ def main():
             'nemenyi_cd': round(f1_r['nemenyi_cd'], 6),
             'q_alpha': round(f1_r['q_alpha'], 6),
             'avg_ranks': {k: round(v, 4) for k, v in f1_r['avg_ranks'].items()},
-            'significant': f1_r['friedman_p'] < ALPHA,
+            'significant': bool(f1_r['friedman_p'] < ALPHA),
         },
         'AUC': {
             'friedman_stat': round(auc_r['friedman_stat'], 6),
@@ -431,7 +431,7 @@ def main():
             'nemenyi_cd': round(auc_r['nemenyi_cd'], 6),
             'q_alpha': round(auc_r['q_alpha'], 6),
             'avg_ranks': {k: round(v, 4) for k, v in auc_r['avg_ranks'].items()},
-            'significant': auc_r['friedman_p'] < ALPHA,
+            'significant': bool(auc_r['friedman_p'] < ALPHA),
         },
     }
     json_path = os.path.join(OUTPUT_DIR, 'statistical_test_results.json')

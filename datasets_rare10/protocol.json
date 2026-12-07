@@ -1,0 +1,10 @@
+{
+  "protocol": "rare10_v1",
+  "maximum_positive_fraction": 0.1,
+  "sampling_seed": 20261104,
+  "retain_all_normals": true,
+  "change_label_mapping": false,
+  "selection": "uniform_without_replacement",
+  "selection_uses_model_scores": false,
+  "interpretation": "controlled downsampled binary tasks, not source prevalence"
+}

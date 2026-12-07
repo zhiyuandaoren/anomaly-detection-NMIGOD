@@ -15,14 +15,11 @@ warnings.filterwarnings('ignore')
 
 
 # ============================================================
-# GCN 模型定义 — 与 GCN 和 NMIGOD 共享相同架构
-# Kipf & Welling, "Semi-Supervised Classification with GCNs", ICLR 2017
+# GCN-LOF 动态消息层；与标准 GCN 的固定归一化传播不同。
+# Qin et al., Eq. (1)-(2).
 # ============================================================
 class GraphConvolution(nn.Module):
-    """
-    单层图卷积: H' = σ(D^{-1/2} Â D^{-1/2} H W)
-    其中 Â = A + I (添加自环)
-    """
+    """Qin et al. Eq. (1)-(2): LOF-weighted, embedding-dependent messages."""
 
     def __init__(self, in_features, out_features, bias=True):
         super(GraphConvolution, self).__init__()
@@ -40,40 +37,39 @@ class GraphConvolution(nn.Module):
         if self.bias is not None:
             nn.init.zeros_(self.bias)
 
-    def forward(self, x, adj_norm):
+    def forward(self, x, adj_norm, lof_scores, alpha=0.5, beta=1.0):
+        edges = adj_norm.coalesce().indices()
+        receivers, senders = edges[0], edges[1]
+        distance = torch.linalg.vector_norm(x[receivers] - x[senders], dim=1)
+        weights = torch.exp(-alpha * distance.square()) * (1.0 + beta * lof_scores[senders])
         support = torch.mm(x, self.weight)
-        output = torch.mm(adj_norm, support)
+        output = torch.zeros((len(x), self.out_features), dtype=support.dtype, device=x.device)
+        output.index_add_(0, receivers, weights[:, None] * support[senders])
         if self.bias is not None:
             output = output + self.bias
         return output
 
 
 class GCNClassifier(nn.Module):
-    """
-    两层 GCN 二分类器 — 用于 GCN-LOF 异常检测
+    """Two LOF-guided layers and a scalar anomaly logit (paper Eq. 1-3)."""
 
-    架构 (Kipf & Welling, ICLR 2017):
-      Input → GCN Layer 1 → ReLU → Dropout → GCN Layer 2 → ReLU → Linear → logit
-
-    GCN-LOF (论文方法, Qin et al., 2025):
-      LOF 作为输入特征增强, GCN 分类器直接输出异常概率
-    """
-
-    def __init__(self, in_features, hidden1=128, hidden2=64, dropout=0.5):
+    def __init__(self, in_features, hidden1=128, hidden2=128, dropout=0.5,
+                 lof_scores=None, alpha=0.5, beta=1.0):
         super(GCNClassifier, self).__init__()
+        # hidden2 参数仅为向后兼容保留, 两层 GCN 只有一个隐藏层
         self.gc1 = GraphConvolution(in_features, hidden1)
-        self.gc2 = GraphConvolution(hidden1, hidden2)
-        self.classifier = nn.Linear(hidden2, 1)
+        self.gc2 = GraphConvolution(hidden1, 1)
         self.dropout = dropout
+        self.alpha = alpha
+        self.beta = beta
+        self.register_buffer("lof_scores", torch.as_tensor(lof_scores, dtype=torch.float32))
 
     def forward(self, x, adj_norm):
-        h = self.gc1(x, adj_norm)
+        h = self.gc1(x, adj_norm, self.lof_scores, self.alpha, self.beta)
         h = F.relu(h)
         h = F.dropout(h, self.dropout, training=self.training)
-        h = self.gc2(h, adj_norm)
-        h = F.relu(h)
-        logits = self.classifier(h)
-        return logits, h
+        logits = self.gc2(h, adj_norm, self.lof_scores, self.alpha, self.beta)
+        return logits.squeeze(-1), h
 
 
 # ============================================================
@@ -95,9 +91,10 @@ class AnomalyDetectionFramework:
     6. 异常分数: GCN 分类器输出 → sigmoid(logit) = P(anomaly | node)
     """
 
-    def __init__(self, k_neighbors=15, hidden1=128, hidden2=64, epochs=200, lr=0.01,
+    def __init__(self, k_neighbors=10, hidden1=128, hidden2=128, epochs=200, lr=0.01,
                  labeled_ratio=0.2, random_state=42,
-                 lof_neighbors=20, lof_contamination='auto'):
+                 lof_neighbors=10, lof_contamination='auto', alpha=0.5, beta=1.0,
+                 dropout=0.5, weight_decay=5e-4):
         self.df_raw = None
         self.df_processed = None
         self.feature_columns = []
@@ -116,10 +113,14 @@ class AnomalyDetectionFramework:
         self.hidden2 = hidden2              # 第二层 GCN 嵌入维度
         self.epochs = epochs                # 训练轮数
         self.lr = lr                        # 学习率
+        self.dropout = dropout
+        self.weight_decay = weight_decay
 
         # LOF 超参数
         self.lof_neighbors = lof_neighbors        # LOF 邻居数
         self.lof_contamination = lof_contamination  # 预期异常比例
+        self.alpha = alpha
+        self.beta = beta
 
         # 半监督设置
         self.labeled_ratio = labeled_ratio  # 有标签数据比例 (默认 20%)
@@ -209,9 +210,11 @@ class AnomalyDetectionFramework:
 
         self.y_true = self.df_processed[self.target_column].apply(map_anomaly)
 
-        all_cols = set(self.df_processed.columns)
         drop_cols = {self.target_column}
-        self.feature_columns = list(all_cols - drop_cols)
+        # 保持 CSV 原始列序 (避免 set 迭代顺序随 PYTHONHASHSEED 变化,
+        # 导致跨进程不可复现)
+        self.feature_columns = [
+            c for c in self.df_processed.columns if c not in drop_cols]
         print(f"用于训练的特征列数量：{len(self.feature_columns)}")
 
         for col in self.feature_columns:
@@ -251,8 +254,8 @@ class AnomalyDetectionFramework:
     # 图构建: k-NN 图 → 对称归一化邻接矩阵
     # ============================================================
     def _build_knn_graph(self, X):
-        """通过 k 近邻构建对称邻接矩阵 (稀疏版本, 适用于大规模 N > 50000)"""
-        from scipy.sparse import coo_matrix, eye
+        """Directed k-NN relation A[i,j]=1 when j is among i's neighbors."""
+        from scipy.sparse import coo_matrix
 
         N = X.shape[0]
         k = min(self.k_neighbors, N - 1)
@@ -267,30 +270,15 @@ class AnomalyDetectionFramework:
         row_idx = np.repeat(np.arange(N), k)
         col_idx = indices[:, 1:].ravel()
         data = np.ones(len(row_idx), dtype=np.float32)
-        adj_sparse = coo_matrix((data, (row_idx, col_idx)), shape=(N, N))
-        adj_sparse = adj_sparse.maximum(adj_sparse.T)
-        adj_sparse = adj_sparse + eye(N, dtype=np.float32)
-        adj_sparse = adj_sparse.tocoo()
+        adj_sparse = coo_matrix((data, (row_idx, col_idx)), shape=(N, N)).tocsr().tocoo()
 
         indices_t = torch.LongTensor(np.vstack([adj_sparse.row, adj_sparse.col]))
         values_t = torch.FloatTensor(adj_sparse.data)
         adj_sparse_tensor = torch.sparse_coo_tensor(
             indices_t, values_t, torch.Size([N, N]), device=self.device)
 
-        degree = torch.sparse.sum(adj_sparse_tensor, dim=1).to_dense()
-        d_inv_sqrt = torch.pow(degree, -0.5)
-        d_inv_sqrt = torch.where(torch.isinf(d_inv_sqrt),
-                                 torch.zeros_like(d_inv_sqrt), d_inv_sqrt)
-
-        d_row = d_inv_sqrt[adj_sparse.row].to(self.device)
-        d_col = d_inv_sqrt[adj_sparse.col].to(self.device)
-        norm_values = d_row * values_t.to(self.device) * d_col
-
-        adj_norm_sparse = torch.sparse_coo_tensor(
-            indices_t, norm_values, torch.Size([N, N]), device=self.device).coalesce()
-
         self.adj = adj_sparse_tensor.coalesce()
-        self.adj_norm = adj_norm_sparse
+        self.adj_norm = self.adj  # Legacy API name; Eq. (2) uses unnormalized weights.
         n_edges = len(adj_sparse.data)
         print(f"[*] 邻接矩阵构建完成, 边数: {n_edges}, 平均度: {n_edges/N:.1f}")
 
@@ -393,32 +381,25 @@ class AnomalyDetectionFramework:
         lof = LocalOutlierFactor(
             n_neighbors=lof_n_neighbors,
             contamination=self.lof_contamination,
-            novelty=True,
+            novelty=False,
             n_jobs=-1
         )
         lof.fit(self.X_features)
-        lof_raw = lof.score_samples(self.X_features)  # 负值 = 更异常
-        lof_scores = -lof_raw.astype(np.float32)       # 取反: 越大越异常
-
-        # 归一化 LOF 分数到 [0, 1]
+        lof_scores = -lof.negative_outlier_factor_.astype(np.float32)
         lof_min, lof_max = lof_scores.min(), lof_scores.max()
         if lof_max > lof_min:
-            lof_norm = (lof_scores - lof_min) / (lof_max - lof_min)
+            lof_scaled = (lof_scores - lof_min) / (lof_max - lof_min)
         else:
-            lof_norm = np.zeros_like(lof_scores)
+            lof_scaled = np.zeros_like(lof_scores)
 
         # 特征拼接: X' = [X_std || LOF_score]
         X_augmented = np.hstack([
             self.X_features,
-            lof_norm.reshape(-1, 1)
+            lof_scaled.reshape(-1, 1)
         ]).astype(np.float32)
         in_features = X_augmented.shape[1]
 
-        anomaly_mean_lof = lof_norm[self.y_true == 1].mean()
-        normal_mean_lof = lof_norm[self.y_true == 0].mean()
         print(f"    LOF 增强完成, 特征维度: {in_features_orig} → {in_features} (+1)")
-        print(f"    LOF 分数 — 异常均值: {anomaly_mean_lof:.4f}, "
-              f"正常均值: {normal_mean_lof:.4f}")
 
         # ======== Step 2: KNN 图构建 (在增强特征空间) ========
         self._build_knn_graph(X_augmented)
@@ -429,7 +410,7 @@ class AnomalyDetectionFramework:
         # ======== Step 4: 准备数据 ========
         self.X_tensor = torch.tensor(X_augmented, dtype=torch.float32,
                                       device=self.device)
-        self.y_tensor = torch.tensor(self.y_true.values, dtype=torch.float32,
+        self.y_tensor = torch.tensor(self.y_true.values, dtype=torch.long,
                                       device=self.device)
 
         self.train_mask_t = torch.tensor(self.train_mask, dtype=torch.bool,
@@ -437,38 +418,27 @@ class AnomalyDetectionFramework:
         self.val_mask_t = torch.tensor(self.val_mask, dtype=torch.bool,
                                         device=self.device)
 
-        # ======== Step 5: 构建 GCN 二分类器 ========
+        # ======== Step 5: 构建 GCN 二分类器 (两层 GCN = 1 个隐藏层) ========
         self.model = GCNClassifier(
             in_features=in_features,
             hidden1=self.hidden1,
             hidden2=self.hidden2,
-            dropout=0.5
+            dropout=self.dropout,
+            lof_scores=lof_scaled,
+            alpha=self.alpha,
+            beta=self.beta,
         ).to(self.device)
 
         optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr,
-                                      weight_decay=5e-4)
+                                      weight_decay=self.weight_decay)
 
         print(f"[*] 模型结构: GCN-LOF (LOF特征增强 + GCN二分类, 论文方法)")
         print(f"    输入维度={in_features} (原{in_features_orig} + LOF), "
-              f"隐藏层1={self.hidden1}, 隐藏层2={self.hidden2}")
+              f"隐藏层={self.hidden1} (1 个), 输出=1 (sigmoid)")
         print(f"    LOF 参数: n_neighbors={lof_n_neighbors}")
 
-        # ======== Step 6: 损失函数 ========
-        n_pos_train = self.y_tensor[self.train_mask_t].sum().item()
-        n_neg_train = self.train_mask_t.sum().item() - n_pos_train
-        if n_pos_train > 0 and n_neg_train > 0:
-            pos_weight = n_neg_train / n_pos_train
-            pos_weight = min(pos_weight, 100.0)
-            criterion = nn.BCEWithLogitsLoss(
-                pos_weight=torch.tensor([pos_weight], device=self.device))
-        else:
-            criterion = nn.BCEWithLogitsLoss()
-
-        n_pos_all = self.y_tensor.sum().item()
-        n_neg_all = N - n_pos_all
-        print(f"    全量 — 异常: {int(n_pos_all)}, 正常: {int(n_neg_all)}")
-        print(f"    训练集 — 异常: {int(n_pos_train)}, 正常: {int(n_neg_train)}, "
-              f"pos_weight: {criterion.pos_weight.item():.2f}")
+        # ======== Step 6: 损失函数 (masked cross-entropy) ========
+        criterion = nn.CrossEntropyLoss()
         print(f"    半监督训练 (仅 {self.train_mask.sum()} 个有标签结点)")
         print(f"[*] 开始训练 (epochs={self.epochs}, device={self.device})...")
 
@@ -478,16 +448,17 @@ class AnomalyDetectionFramework:
             optimizer.zero_grad()
             logits, _ = self.model(self.X_tensor, self.adj_norm)
 
-            loss = criterion(logits[self.train_mask_t].view(-1),
-                           self.y_tensor[self.train_mask_t])
+            class_logits = torch.stack((-0.5 * logits, 0.5 * logits), dim=1)
+            loss = criterion(class_logits[self.train_mask_t],
+                             self.y_tensor[self.train_mask_t])
 
             loss.backward()
             optimizer.step()
 
             if (epoch + 1) % 50 == 0:
                 with torch.no_grad():
-                    probs = torch.sigmoid(logits.view(-1))
-                    preds = (probs >= 0.5).float()
+                    probs = torch.sigmoid(logits)
+                    preds = (probs >= 0.5).long()
 
                     train_acc = (preds[self.train_mask_t] ==
                                 self.y_tensor[self.train_mask_t]).float().mean().item()
@@ -514,20 +485,12 @@ class AnomalyDetectionFramework:
         self.model.eval()
         with torch.no_grad():
             logits, h = self.model(self.X_tensor, self.adj_norm)
-            scores = torch.sigmoid(logits).view(-1)
+            scores = torch.sigmoid(logits)
             self.scores = scores.cpu().numpy().astype(np.float64)
-            self.logits = logits.view(-1).cpu().numpy()
+            self.logits = logits.cpu().numpy()
             self.h_embeddings = h.cpu().numpy()
 
-        anomaly_mean = self.scores[self.y_true == 1].mean()
-        normal_mean = self.scores[self.y_true == 0].mean()
-        if anomaly_mean < normal_mean:
-            print(f"[!] 分数方向倒置, 自动翻转")
-            self.scores = 1.0 - self.scores
-            self.logits = -self.logits
-
         print(f"异常分数计算完成, 范围: [{self.scores.min():.4f}, {self.scores.max():.4f}]")
-        print(f"  异常类平均分数: {anomaly_mean:.4f}, 正常类平均分数: {normal_mean:.4f}")
 
     # ============================================================
     # 阈值优化 (仅在验证集上)
@@ -672,18 +635,18 @@ class AnomalyDetectionFramework:
                             help='异常值, 逗号分隔 (如 "1,-1")')
         parser.add_argument('--output', '-o', type=str, default='./output',
                             help='输出文件夹路径')
-        parser.add_argument('--k-neighbors', type=int, default=15,
-                            help='k-NN 图的 k 值 (默认: 15)')
+        parser.add_argument('--k-neighbors', type=int, default=10,
+                            help='k-NN 图的 k 值 (默认: 10)')
         parser.add_argument('--hidden1', type=int, default=128,
                             help='第一层 GCN 隐藏维度 (默认: 128)')
-        parser.add_argument('--hidden2', type=int, default=64,
-                            help='第二层 GCN 隐藏维度 (默认: 64)')
+        parser.add_argument('--hidden2', type=int, default=128,
+                            help='兼容参数; 两层 GCN 只使用一个隐藏层')
         parser.add_argument('--epochs', type=int, default=200,
                             help='训练轮数 (默认: 200)')
         parser.add_argument('--lr', type=float, default=0.01,
                             help='学习率 (默认: 0.01)')
-        parser.add_argument('--lof-neighbors', type=int, default=20,
-                            help='LOF 邻居数 (默认: 20)')
+        parser.add_argument('--lof-neighbors', type=int, default=10,
+                            help='LOF 邻居数 (默认: 10)')
         parser.add_argument('--lof-contamination', type=str, default='auto',
                             help='LOF 预期异常比例 (默认: auto)')
         args = parser.parse_args()

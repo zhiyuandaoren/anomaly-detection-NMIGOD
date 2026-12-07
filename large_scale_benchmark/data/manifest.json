@@ -1,0 +1,72 @@
+{
+  "campaign": {
+    "n_total": 41188,
+    "n_features": 62,
+    "anomaly_ratio": 0.11265417111780131,
+    "sizes": [
+      41188
+    ],
+    "label_col": "label",
+    "anomaly_ratio_by_size": {
+      "full": 0.11265417111780131
+    },
+    "prepared_sha256": "1fc877c69383751478551854dd835485d6060e0a123233d9b631f56b67a53198",
+    "upstream_url": "https://raw.githubusercontent.com/Minqi824/ADBench/main/adbench/datasets/Classical/5_campaign.npz"
+  },
+  "creditcard": {
+    "n_total": 284807,
+    "n_features": 29,
+    "anomaly_ratio": 0.0017,
+    "sizes": [
+      284807
+    ],
+    "label_col": "label",
+    "anomaly_ratio_by_size": {
+      "full": 0.0017
+    },
+    "prepared_sha256": "3947b7c1f2e95ae9c22c5a5308ad9d5787862604bae61dc5ae5ad586c51542ab",
+    "upstream_url": "https://www.openml.org/d/1597"
+  },
+  "donors": {
+    "n_total": 619326,
+    "n_features": 10,
+    "anomaly_ratio": 0.05927411411760527,
+    "sizes": [
+      619326
+    ],
+    "label_col": "label",
+    "anomaly_ratio_by_size": {
+      "full": 0.05927411411760527
+    },
+    "prepared_sha256": "2cccbc672103573e5d67e4818d68372b733615bf95e90383f31504c59cf91621",
+    "upstream_url": "https://raw.githubusercontent.com/Minqi824/ADBench/main/adbench/datasets/Classical/11_donors.npz"
+  },
+  "celeba": {
+    "n_total": 202599,
+    "n_features": 39,
+    "anomaly_ratio": 0.022443348683853327,
+    "sizes": [
+      202599
+    ],
+    "label_col": "label",
+    "anomaly_ratio_by_size": {
+      "full": 0.022443348683853327
+    },
+    "prepared_sha256": "3ce56567d952b61b6ff63cddf6170f38b6d05778ed7bcafbc88da4328ebdd748",
+    "upstream_url": "https://raw.githubusercontent.com/Minqi824/ADBench/main/adbench/datasets/Classical/8_celeba.npz"
+  },
+  "kddcup99": {
+    "n_total": 4898431,
+    "n_features": 41,
+    "anomaly_ratio": 0.8014,
+    "sizes": [
+      4898431
+    ],
+    "label_col": "label",
+    "anomaly_ratio_by_size": {
+      "full": 0.8014
+    },
+    "prepared_sha256": "4e19f06c2c4631d7be480a6c527231434809a2a7b6c13d2cb3242995579b4fd7",
+    "upstream_url": "https://archive.ics.uci.edu/dataset/130/kdd+cup+1999+data"
+  }
+}

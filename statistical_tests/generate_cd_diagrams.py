@@ -44,6 +44,7 @@ ALGO_COLORS = {
     'DASOD':   '#d4556b',  # lighter red
     'GCN':     '#1e5fa8',  # blue
     'GCN-LOF': '#2975c7',  # medium blue
+    'GAE':     '#8c564b',  # brown
     'NIEOD':   '#e0884a',  # orange-brown
     'NMIGOD':  '#1450a0',  # dark blue (best performer)
 }
@@ -53,6 +54,7 @@ ALGO_MARKERS = {
     'DASOD':   's',
     'GCN':     'D',
     'GCN-LOF': '^',
+    'GAE':     'X',
     'NIEOD':   'v',
     'NMIGOD':  'P',
 }
@@ -61,6 +63,16 @@ ALGO_MARKERS = {
 # Data
 # ============================================================
 
+# 论文实验配置: 20 个数据集 × 7 个对比算法 (与论文表格一致)
+PAPER_ALGOS = ['ADFNR', 'GCN', 'GCN-LOF', 'GAE', 'DASOD', 'NIEOD', 'NMIGOD']
+PAPER_DATASETS = [
+    'banknote', 'breast-cancer', 'car', 'cmc',
+    'dermatology', 'diabetes', 'hcv_v2', 'heart', 'horse', 'ilpd',
+    'iris', 'kr_vs_kp', 'mammographic_mass', 'mushroom', 'nursery',
+    'parkinsons', 'raisin', 'statlog_australian_v2', 'wine', 'zoo',
+]
+
+
 def load_data():
     base = os.path.join(os.path.dirname(OUTPUT_DIR), 'metrics')
     f1_df = pd.read_csv(os.path.join(base, 'f1_score.csv'), index_col=0)
@@ -68,6 +80,11 @@ def load_data():
     for df in [f1_df, auc_df]:
         if 'Average' in df.index:
             df.drop('Average', inplace=True)
+    # 筛选到论文配置 (24 数据集 × 6 算法)
+    f1_df = f1_df.loc[[d for d in PAPER_DATASETS if d in f1_df.index],
+                      [a for a in PAPER_ALGOS if a in f1_df.columns]]
+    auc_df = auc_df.loc[[d for d in PAPER_DATASETS if d in auc_df.index],
+                        [a for a in PAPER_ALGOS if a in auc_df.columns]]
     return f1_df, auc_df
 
 

@@ -1,0 +1,13 @@
+{
+  "dataset": "campaign",
+  "url": "https://raw.githubusercontent.com/Minqi824/ADBench/main/adbench/datasets/Classical/5_campaign.npz",
+  "source": "ADBench public Classical archive; original binary mapping preserved",
+  "objects": 41188,
+  "attributes": 62,
+  "positives": 4640,
+  "positive_ratio": 0.11265417111780131,
+  "raw_sha256": "74dd4d0072d6c6f1aabab63bc102f9633454f32bb936fa9bcfbd38f9f2386bcd",
+  "prepared_sha256": "1fc877c69383751478551854dd835485d6060e0a123233d9b631f56b67a53198",
+  "target_size": 40000,
+  "mapping": "Preserve published y=1 anomaly, y=0 normal; no label remapping"
+}

@@ -20,7 +20,6 @@ class AnomalyDetectionFramework:
         self.best_threshold = None
         self.epsilon = epsilon
         self.output_folder = "./output"
-        self.epsilon = 0.5  # ADFNR 核心参数：模糊邻域半径
         self.numerical_mask = []  # 记录哪些列是数值型
 
     def get_user_inputs(self):
@@ -74,9 +73,8 @@ class AnomalyDetectionFramework:
         self.y_true = self.df_processed[self.target_column].apply(map_anomaly)
 
         # 2. 确定特征列
-        all_cols = set(self.df_processed.columns)
-        drop_cols = {self.target_column}
-        self.feature_columns = list(all_cols - drop_cols)
+        self.feature_columns = [c for c in self.df_processed.columns
+                                if c != self.target_column]
         print(f"用于训练的特征列：{self.feature_columns}")
 
         # 3. 缺失值处理 & 类型统一/归一化 (为 ADFNR 准备)

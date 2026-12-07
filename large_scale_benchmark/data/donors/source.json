@@ -1,0 +1,13 @@
+{
+  "dataset": "donors",
+  "url": "https://raw.githubusercontent.com/Minqi824/ADBench/main/adbench/datasets/Classical/11_donors.npz",
+  "source": "ADBench public Classical archive; original binary mapping preserved",
+  "objects": 619326,
+  "attributes": 10,
+  "positives": 36710,
+  "positive_ratio": 0.05927411411760527,
+  "raw_sha256": "5824ec854465f2763b4bfe3da1ae9f25ed5433b5c6e265d42e37da4f82a58679",
+  "prepared_sha256": "2cccbc672103573e5d67e4818d68372b733615bf95e90383f31504c59cf91621",
+  "target_size": 80000,
+  "mapping": "Preserve published y=1 anomaly, y=0 normal; no label remapping"
+}

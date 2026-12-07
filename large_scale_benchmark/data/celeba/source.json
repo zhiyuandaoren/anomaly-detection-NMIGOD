@@ -1,0 +1,13 @@
+{
+  "dataset": "celeba",
+  "url": "https://raw.githubusercontent.com/Minqi824/ADBench/main/adbench/datasets/Classical/8_celeba.npz",
+  "source": "ADBench public Classical archive; original binary mapping preserved",
+  "objects": 202599,
+  "attributes": 39,
+  "positives": 4547,
+  "positive_ratio": 0.022443348683853327,
+  "raw_sha256": "1cadfdea14cd8d240eca715a70c09c88af8621d086a7478c63f602d97adef0b5",
+  "prepared_sha256": "3ce56567d952b61b6ff63cddf6170f38b6d05778ed7bcafbc88da4328ebdd748",
+  "target_size": 100000,
+  "mapping": "Preserve published y=1 anomaly, y=0 normal; no label remapping"
+}

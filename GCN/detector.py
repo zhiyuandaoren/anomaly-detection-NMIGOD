@@ -61,20 +61,21 @@ class GraphConvolution(nn.Module):
 class GCNClassifier(nn.Module):
     """
     两层 GCN 二分类器 — 用于异常检测
+    (Kipf & Welling, ICLR 2017: 两层 GCN = 1 个隐藏层)
 
-    架构 (Kipf & Welling, ICLR 2017, Section 2.1):
-      Input → GCN Layer 1 → ReLU → Dropout → GCN Layer 2 → ReLU → Linear → logit
+    架构:
+      Input → GCN Layer 1 (d → h1) → ReLU → Dropout(0.5)
+            → GCN Layer 2 (h1 → 2) → softmax → (P(正常), P(异常))
 
-    训练目标: 最小化交叉熵损失, 将结点分类为正常(0)或异常(1)
-
-    异常分数 = sigmoid(logit) = P(异常 | 结点特征, 图结构)
+    训练目标: masked cross-entropy (仅标注结点)
+    异常分数 = Z_{x,1} = P(异常 | 结点)
     """
 
-    def __init__(self, in_features, hidden1=128, hidden2=64, dropout=0.5):
+    def __init__(self, in_features, hidden1=128, hidden2=128, dropout=0.5):
         super(GCNClassifier, self).__init__()
+        # hidden2 参数仅为向后兼容保留, 两层 GCN 只有一个隐藏层
         self.gc1 = GraphConvolution(in_features, hidden1)
-        self.gc2 = GraphConvolution(hidden1, hidden2)
-        self.classifier = nn.Linear(hidden2, 1)  # 二分类输出
+        self.gc2 = GraphConvolution(hidden1, 2)
         self.dropout = dropout
 
     def forward(self, x, adj_norm):
@@ -82,20 +83,16 @@ class GCNClassifier(nn.Module):
         x: 节点特征矩阵 (N, in_features)
         adj_norm: 对称归一化邻接矩阵 (N, N)
         返回:
-          logits: 二分类 logits (N, 1) — 正值倾向于异常类
-          h: 节点嵌入 (N, hidden2) — 中间层表示
+          logits: 二分类 logits (N, 2)
+          h: 节点嵌入 (N, hidden1) — 隐藏层表示
         """
         # 第一层 GCN: H^(1) = ReLU(D^{-1/2}ÂD^{-1/2} X W^(0))
         h = self.gc1(x, adj_norm)
         h = F.relu(h)
         h = F.dropout(h, self.dropout, training=self.training)
 
-        # 第二层 GCN: H^(2) = ReLU(D^{-1/2}ÂD^{-1/2} H^(1) W^(1))
-        h = self.gc2(h, adj_norm)
-        h = F.relu(h)
-
-        # 分类器: logits = H^(2) W_classifier (sigmoid 隐含在 BCEWithLogitsLoss 中)
-        logits = self.classifier(h)
+        # 第二层 GCN: Z = D^{-1/2}ÂD^{-1/2} H^(1) W^(1)  (softmax 在损失中)
+        logits = self.gc2(h, adj_norm)
         return logits, h
 
 
@@ -103,8 +100,9 @@ class GCNClassifier(nn.Module):
 # 异常检测框架 (遵循项目统一接口)
 # ============================================================
 class AnomalyDetectionFramework:
-    def __init__(self, k_neighbors=15, hidden1=128, hidden2=64, epochs=200, lr=0.01,
-                 labeled_ratio=0.2, random_state=42):
+    def __init__(self, k_neighbors=10, hidden1=128, hidden2=128, epochs=200, lr=0.01,
+                 labeled_ratio=0.2, random_state=42, dropout=0.5,
+                 weight_decay=5e-4):
         self.df_raw = None
         self.df_processed = None
         self.feature_columns = []
@@ -123,6 +121,8 @@ class AnomalyDetectionFramework:
         self.hidden2 = hidden2              # 第二层 GCN 嵌入维度
         self.epochs = epochs                # 训练轮数
         self.lr = lr                        # 学习率
+        self.dropout = dropout
+        self.weight_decay = weight_decay
 
         # 半监督设置
         self.labeled_ratio = labeled_ratio  # 有标签数据比例 (默认 20%)
@@ -214,9 +214,11 @@ class AnomalyDetectionFramework:
         self.y_true = self.df_processed[self.target_column].apply(map_anomaly)
 
         # 2. 确定特征列
-        all_cols = set(self.df_processed.columns)
         drop_cols = {self.target_column}
-        self.feature_columns = list(all_cols - drop_cols)
+        # 保持 CSV 原始列序 (避免 set 迭代顺序随 PYTHONHASHSEED 变化,
+        # 导致跨进程不可复现)
+        self.feature_columns = [
+            c for c in self.df_processed.columns if c not in drop_cols]
         print(f"用于训练的特征列数量：{len(self.feature_columns)}")
 
         # 3. 缺失值填充
@@ -434,7 +436,7 @@ class AnomalyDetectionFramework:
         # 3. 准备数据
         self.X_tensor = torch.tensor(self.X_features, dtype=torch.float32,
                                       device=self.device)
-        self.y_tensor = torch.tensor(self.y_true.values, dtype=torch.float32,
+        self.y_tensor = torch.tensor(self.y_true.values, dtype=torch.long,
                                       device=self.device)
 
         # 转换掩码为 tensor
@@ -443,51 +445,39 @@ class AnomalyDetectionFramework:
         self.val_mask_t = torch.tensor(self.val_mask, dtype=torch.bool,
                                         device=self.device)
 
-        # 4. 构建 GCN 二分类器
+        # 4. 构建 GCN 二分类器 (两层 GCN = 1 个隐藏层)
         self.model = GCNClassifier(
             in_features=in_features,
             hidden1=self.hidden1,
             hidden2=self.hidden2,
-            dropout=0.5
+            dropout=self.dropout
         ).to(self.device)
 
         # 5. 优化器 (GCN 论文: Adam, lr=0.01)
         optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr,
-                                      weight_decay=5e-4)
+                                      weight_decay=self.weight_decay)
 
         print(f"[*] 模型结构: GCN 二分类器 ")
-        print(f"    输入维度={in_features}, 隐藏层1={self.hidden1}, "
-              f"隐藏层2={self.hidden2}, 输出=1 (logit)")
+        print(f"    输入维度={in_features}, 隐藏层={self.hidden1} (1 个), "
+              f"输出=2 (softmax)")
         print(f"[*] 开始训练 (epochs={self.epochs}, device={self.device})...")
 
-        # 6. 训练循环 — 仅在有标签训练集上计算损失
-        #    BCEWithLogitsLoss = sigmoid + binary cross-entropy (数值稳定)
+        # 6. 训练循环 — 仅在有标签训练集上计算 masked cross-entropy
         self.model.train()
 
-        # 类别不平衡权重基于训练集计算
-        n_pos_train = self.y_tensor[self.train_mask_t].sum().item()
-        n_neg_train = self.train_mask_t.sum().item() - n_pos_train
-        if n_pos_train > 0 and n_neg_train > 0:
-            pos_weight = n_neg_train / n_pos_train
-            pos_weight = min(pos_weight, 100.0)
-            criterion = nn.BCEWithLogitsLoss(
-                pos_weight=torch.tensor([pos_weight], device=self.device))
-        else:
-            criterion = nn.BCEWithLogitsLoss()
+        criterion = nn.CrossEntropyLoss()
 
         n_pos_all = self.y_tensor.sum().item()
         n_neg_all = N - n_pos_all
         print(f"    全量 — 异常: {int(n_pos_all)}, 正常: {int(n_neg_all)}")
-        print(f"    训练集 — 异常: {int(n_pos_train)}, 正常: {int(n_neg_train)}, "
-              f"pos_weight: {criterion.pos_weight.item():.2f}")
 
         for epoch in range(self.epochs):
             optimizer.zero_grad()
             logits, _ = self.model(self.X_tensor, self.adj_norm)
 
             # 仅在有标签训练集上计算损失
-            loss = criterion(logits[self.train_mask_t].view(-1),
-                           self.y_tensor[self.train_mask_t])
+            loss = criterion(logits[self.train_mask_t],
+                             self.y_tensor[self.train_mask_t])
 
             loss.backward()
             optimizer.step()
@@ -495,8 +485,8 @@ class AnomalyDetectionFramework:
             if (epoch + 1) % 50 == 0:
                 # 训练集准确率 + 验证集准确率
                 with torch.no_grad():
-                    probs = torch.sigmoid(logits.view(-1))
-                    preds = (probs >= 0.5).float()
+                    probs = F.softmax(logits, dim=1)
+                    preds = probs.argmax(dim=1)
 
                     train_acc = (preds[self.train_mask_t] ==
                                 self.y_tensor[self.train_mask_t]).float().mean().item()
@@ -526,11 +516,12 @@ class AnomalyDetectionFramework:
         with torch.no_grad():
             logits, h = self.model(self.X_tensor, self.adj_norm)
 
-            # 异常分数 = sigmoid(logits) → P(异常 | 结点)
-            scores = torch.sigmoid(logits).view(-1)
+            # 异常分数 = Z_{x,1} = P(异常 | 结点) (softmax 第二分量)
+            probs = F.softmax(logits, dim=1)
+            scores = probs[:, 1]
 
             self.scores = scores.cpu().numpy().astype(np.float64)
-            self.logits = logits.view(-1).cpu().numpy()
+            self.logits = logits[:, 1].cpu().numpy()
             self.h_embeddings = h.cpu().numpy()
 
         # 验证分数方向: 异常样本的分数应高于正常样本
@@ -698,11 +689,11 @@ class AnomalyDetectionFramework:
                             help='异常值, 逗号分隔 (如 "1,-1")')
         parser.add_argument('--output', '-o', type=str, default='./output',
                             help='输出文件夹路径')
-        parser.add_argument('--k-neighbors', type=int, default=15,
-                            help='k-NN 图的 k 值 (默认: 15)')
+        parser.add_argument('--k-neighbors', type=int, default=10,
+                            help='k-NN 图的 k 值 (默认: 10)')
         parser.add_argument('--hidden1', type=int, default=128,
                             help='第一层 GCN 隐藏维度 (默认: 128)')
-        parser.add_argument('--hidden2', type=int, default=64,
+        parser.add_argument('--hidden2', type=int, default=128,
                             help='第二层 GCN 隐藏维度 (默认: 64)')
         parser.add_argument('--epochs', type=int, default=200,
                             help='训练轮数 (默认: 200)')
